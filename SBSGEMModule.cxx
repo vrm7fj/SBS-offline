@@ -42,6 +42,14 @@ SBSGEMModule::SBSGEMModule( const char *name, const char *description,
   fOnlineZeroSuppression = kFALSE;
 
   fCommonModeFlag = 0; //"sorting" method
+
+  fMLBufferOn = kFALSE;
+  fNbuf = 0;
+  fNbuf_samples = 0;
+  fBufCurrent = -1;
+  fNbufAPV = 0;
+  fNbufAPV_samples = 0;
+  
   fCommonModeOnlFlag = 3; // 3 = Danning method during GMn, 4 = Danning method during GEn
   //Default: discard highest and lowest 28 strips for "sorting method" common-mode calculation:
   fCommonModeNstripRejectHigh = 28; 
@@ -290,12 +298,17 @@ Int_t SBSGEMModule::ReadDatabase( const TDatime& date ){
   fUStripOffset = 0.0;
   fVStripOffset = 0.0;
 
+  fNproj = 0;
+  fMLWindowStrips = 50.0;
+
   //std::cout << "Before loadDB, fCommonModePlotsInitialized = " << fCommonModePlotsInitialized << std::endl;
 
   int cmplots_flag = fMakeCommonModePlots ? 1 : 0;
   int zerosuppress_flag = fZeroSuppress ? 1 : 0;
   int negsignalstudy_flag = fNegSignalStudy ? 1 : 0;
   int onlinezerosuppress_flag = fOnlineZeroSuppression ? 1 : 0;
+
+  int mlbuffer_flag = fMLBufferOn ? 1 : 0;
 
   int eventinfoplots_flag = fMakeEventInfoPlots ? 1 : 0;
 
@@ -442,6 +455,8 @@ Int_t SBSGEMModule::ReadDatabase( const TDatime& date ){
     { "threshV_wTScorr_vs_trigphase", &fThreshV_wTScorr_vs_TrigPhase, kDoubleV, 0, 1, 1 },
     { "threshU_uTScorr_vs_trigphase", &fThreshU_uTScorr_vs_TrigPhase, kDoubleV, 0, 1, 1 },
     { "threshV_uTScorr_vs_trigphase", &fThreshV_uTScorr_vs_TrigPhase, kDoubleV, 0, 1, 1 },
+    { "mlbuffer", &mlbuffer_flag, kUInt, 0, 1, 1}, //(optional, search): buffer all strips before ZS
+    { "mlwindow", &fMLWindowStrips, kDouble, 0, 1, 1}, //(optional, search): ML tagging half-width in strips
     {0}
   };
   status = LoadDB( file, date, request, fPrefix, 1 ); //The "1" after fPrefix means search up the tree
@@ -454,6 +469,8 @@ Int_t SBSGEMModule::ReadDatabase( const TDatime& date ){
   if( !fCommonModePlots_DBoverride ) fMakeCommonModePlots = cmplots_flag != 0;
   fZeroSuppress = zerosuppress_flag != 0;
   fOnlineZeroSuppression = onlinezerosuppress_flag != 0;
+
+  fMLBufferOn = mlbuffer_flag != 0;
 
   fNegSignalStudy = negsignalstudy_flag != 0;
 
@@ -747,8 +764,40 @@ Int_t SBSGEMModule::ReadDatabase( const TDatime& date ){
   fADCsamples1D.resize( nstripsmax * fN_MPD_TIME_SAMP );
   fRawADCsamples1D.resize( nstripsmax * fN_MPD_TIME_SAMP );
   fADCsamplesDeconv1D.resize( nstripsmax * fN_MPD_TIME_SAMP );
+
+  if( fMLBufferOn ){
+    UInt_t napvmax = fMPDmap.size();
+    fBufStrip.resize( nstripsmax );
+    fBufIsU.resize( nstripsmax );
+    fBufAPVindex.resize( nstripsmax );
+    fBufADC.resize( nstripsmax * fN_MPD_TIME_SAMP );
+    fBufRawADC.resize( nstripsmax * fN_MPD_TIME_SAMP );
+    fBufPed.resize( nstripsmax );
+    fBufRMS.resize( nstripsmax );
+    fBufGain.resize( nstripsmax );
+    fBufFlags.resize( nstripsmax );
+    fBufHitIndex.resize( nstripsmax );
+    fBufAPVpos.resize( napvmax );
+    fBufAPVisU.resize( napvmax );
+    fBufAPVnch.resize( napvmax );
+    fBufAPVflags.resize( napvmax );
+    fBufAPVCM.resize( napvmax * fN_MPD_TIME_SAMP );
+    fBufAPVCMonline.resize( napvmax * fN_MPD_TIME_SAMP );
+    fBufAPVCMcorr.resize( napvmax * fN_MPD_TIME_SAMP );
+
+    fBufTrack.resize( nstripsmax );
+    fBufDstrip.resize( nstripsmax );
+    fProjTrack.resize( kMaxMLProj );
+    fProjHasHit.resize( kMaxMLProj );
+    fProjNhits.resize( kMaxMLProj );
+    fProjU.resize( kMaxMLProj );
+    fProjV.resize( kMaxMLProj );
+    fProjUstrip.resize( kMaxMLProj );
+    fProjVstrip.resize( kMaxMLProj );
+    fProjHitU.resize( kMaxMLProj );
+    fProjHitV.resize( kMaxMLProj );
+  }
  
-  
   //default all common-mode mean and RMS values to 0 and 10 respectively if they were
   // NOT loaded from the DB and/or they are loaded with the wrong size:
   if( fCommonModeMeanU.size() != fNAPVs_U ){
@@ -1398,7 +1447,46 @@ Int_t SBSGEMModule::DefineVariables( EMode mode ) {
 
   ret = DefineVarsFromList( vartiming, mode );
   ret = DefineVarsFromList( varmisc, mode );
-  
+
+  if( fMLBufferOn && !fBufStrip.empty() && !fBufAPVpos.empty() ){
+    VarDef varmlbuf[] = {
+      { "mlbuf.nstrips", "buffered strips (before ZS)", kInt, 0, &fNbuf },
+      { "mlbuf.istrip", "strip number", kUInt, 0, &(fBufStrip[0]), &fNbuf },
+      { "mlbuf.IsU", "U strip? (1/0)", kUInt, 0, &(fBufIsU[0]), &fNbuf },
+      { "mlbuf.iapv", "index into mlbuf.apv_*", kInt, 0, &(fBufAPVindex[0]), &fNbuf },
+      { "mlbuf.ADCsamples", "ped+CM sub, before gain (isamp+Nsamp*istrip)", kDouble, 0, &(fBufADC[0]), &fNbuf_samples },
+      { "mlbuf.rawADCsamples", "ADC as decoded (isamp+Nsamp*istrip)", kInt, 0, &(fBufRawADC[0]), &fNbuf_samples },
+      { "mlbuf.ped", "offline pedestal", kDouble, 0, &(fBufPed[0]), &fNbuf },
+      { "mlbuf.rms", "pedestal RMS", kDouble, 0, &(fBufRMS[0]), &fNbuf },
+      { "mlbuf.gain", "APV gain (not applied)", kDouble, 0, &(fBufGain[0]), &fNbuf },
+      { "mlbuf.flags", "1 passZS,2 goodCM,4 fullreadout,8 onlineCM,16 CM out of range", kUInt, 0, &(fBufFlags[0]), &fNbuf },
+      { "mlbuf.hitidx", "index into strip.* (-1 = not kept)", kInt, 0, &(fBufHitIndex[0]), &fNbuf },
+      { "mlbuf.napv", "buffered APVs", kInt, 0, &fNbufAPV },
+      { "mlbuf.apv_pos", "APV position", kUInt, 0, &(fBufAPVpos[0]), &fNbufAPV },
+      { "mlbuf.apv_IsU", "U APV? (1/0)", kUInt, 0, &(fBufAPVisU[0]), &fNbufAPV },
+      { "mlbuf.apv_nch", "channels received", kUInt, 0, &(fBufAPVnch[0]), &fNbufAPV },
+      { "mlbuf.apv_flags", "APV flags", kUInt, 0, &(fBufAPVflags[0]), &fNbufAPV },
+      { "mlbuf.apv_CM", "offline CM (isamp+Nsamp*iapv)", kDouble, 0, &(fBufAPVCM[0]), &fNbufAPV_samples },
+      { "mlbuf.apv_CMonline", "online CM (isamp+Nsamp*iapv)", kDouble, 0, &(fBufAPVCMonline[0]), &fNbufAPV_samples },
+      { "mlbuf.apv_CMcorr", "CM correction (isamp+Nsamp*iapv)", kDouble, 0, &(fBufAPVCMcorr[0]), &fNbufAPV_samples },
+      { "mlbuf.trk", "nearest track within window (-1 = none)", kInt, 0, &(fBufTrack[0]), &fNbuf },
+      { "mlbuf.dstrip", "istrip - projected strip of that track", kDouble, 0, &(fBufDstrip[0]), &fNbuf },
+      { "mlbuf.nproj", "number of track projections", kInt, 0, &fNproj },
+      { "mlbuf.proj_trk", "track index", kInt, 0, &(fProjTrack[0]), &fNproj },
+      { "mlbuf.proj_hashit", "1 = hit on track here (class A)", kInt, 0, &(fProjHasHit[0]), &fNproj },
+      { "mlbuf.proj_nhits", "hits on track", kInt, 0, &(fProjNhits[0]), &fNproj },
+      { "mlbuf.proj_u", "projected U [m]", kDouble, 0, &(fProjU[0]), &fNproj },
+      { "mlbuf.proj_v", "projected V [m]", kDouble, 0, &(fProjV[0]), &fNproj },
+      { "mlbuf.proj_ustrip", "projected U strip", kDouble, 0, &(fProjUstrip[0]), &fNproj },
+      { "mlbuf.proj_vstrip", "projected V strip", kDouble, 0, &(fProjVstrip[0]), &fNproj },
+      { "mlbuf.proj_uhit", "hit U [m] (class A)", kDouble, 0, &(fProjHitU[0]), &fNproj },
+      { "mlbuf.proj_vhit", "hit V [m] (class A)", kDouble, 0, &(fProjHitV[0]), &fNproj },
+      { nullptr }
+    };
+    Int_t retml = DefineVarsFromList( varmlbuf, mode );
+    if( retml != kOK ) return retml;
+  }
+    
   if( ret != kOK )
     return ret;
 
@@ -1419,6 +1507,13 @@ void SBSGEMModule::Clear( Option_t* opt){ //we will want to clear out many more 
   fNstrips_hitV_neg = 0;
   fNdecoded_ADCsamples = 0;
   fIsDecoded = false;
+
+  fNbuf = 0;
+  fNbuf_samples = 0;
+  fBufCurrent = -1;
+  fNbufAPV = 0;
+  fNbufAPV_samples = 0;
+  fNproj = 0;
 
   fClustering1DIsDone = false;
   
@@ -2209,7 +2304,27 @@ Int_t   SBSGEMModule::Decode( const THaEvData& evdata ){
       }
       //at this point all common mode calculations are done
 
-      
+      Int_t bufAPV = -1;
+      if( fMLBufferOn && fNbufAPV < (Int_t) fBufAPVpos.size() ){
+        bufAPV = fNbufAPV;
+        UInt_t apvflags = 0;
+        if( goodCM )          apvflags |= kMLGoodCM;
+        if( fullreadout )     apvflags |= kMLFullReadout;
+        if( CM_ENABLED )      apvflags |= kMLOnlineCM;
+        if( CM_OUT_OF_RANGE ) apvflags |= kMLCMOutOfRange;
+        fBufAPVpos[bufAPV]   = it->pos;
+        fBufAPVisU[bufAPV]   = ( axis == SBSGEM::kUaxis ) ? 1 : 0;
+        fBufAPVnch[bufAPV]   = nstrips;
+        fBufAPVflags[bufAPV] = apvflags;
+        for( int isamp=0; isamp<fN_MPD_TIME_SAMP; isamp++ ){
+          fBufAPVCM[isamp + fN_MPD_TIME_SAMP*bufAPV]       = commonMode[isamp];
+          fBufAPVCMonline[isamp + fN_MPD_TIME_SAMP*bufAPV] = fCM_online[isamp];
+          fBufAPVCMcorr[isamp + fN_MPD_TIME_SAMP*bufAPV]   = CommonModeCorrection[isamp];
+        }
+        fNbufAPV++;
+        fNbufAPV_samples = fNbufAPV * fN_MPD_TIME_SAMP;
+      }
+
       //std::cout << "finished common mode " << std::endl;
       // Last loop over all the strips and samples in the data and populate/calculate global variables that are passed to track-finding:
       //Int_t ihit = 0;
@@ -2358,6 +2473,33 @@ Int_t   SBSGEMModule::Decode( const THaEvData& evdata ){
 	//fill pedestal diagnostic histograms if and only if we are in pedestal mode or plot common mode 
 	// AND the CM_ENABLED is not set, meaning we did cm and ped subtraction offline
 
+	fBufCurrent = -1;
+	if( fMLBufferOn && fNbuf < (Int_t) fBufStrip.size() ){
+	  Int_t ib = fNbuf;
+	  fBufStrip[ib]    = strip;
+	  fBufIsU[ib]      = ( axis == SBSGEM::kUaxis ) ? 1 : 0;
+	  fBufAPVindex[ib] = bufAPV;
+	  for( Int_t isamp=0; isamp<fN_MPD_TIME_SAMP; isamp++ ){
+	    fBufADC[isamp + fN_MPD_TIME_SAMP*ib]    = ADCtemp[isamp];
+	    fBufRawADC[isamp + fN_MPD_TIME_SAMP*ib] = rawADCtemp[isamp];
+	  }
+	  fBufPed[ib]  = ( axis == SBSGEM::kUaxis ) ? fPedestalU[strip] : fPedestalV[strip];
+	  fBufRMS[ib]  = rmstemp;
+	  fBufGain[ib] = gaintemp;
+	  UInt_t flags = 0;
+	  if( !fZeroSuppress || ( ADCsum_temp/double(fN_MPD_TIME_SAMP) > fZeroSuppressRMS*rmstemp ) ) flags |= kMLPassZS;
+	  if( goodCM )          flags |= kMLGoodCM;
+	  if( fullreadout )     flags |= kMLFullReadout;
+	  if( CM_ENABLED )      flags |= kMLOnlineCM;
+	  if( CM_OUT_OF_RANGE ) flags |= kMLCMOutOfRange;
+	  fBufFlags[ib]    = flags;
+	  fBufHitIndex[ib] = -1;
+    fBufTrack[ib]  = -1;
+	  fBufDstrip[ib] = 1.e9;
+	  fBufCurrent = ib;
+	  fNbuf++;
+	  fNbuf_samples = fNbuf * fN_MPD_TIME_SAMP;
+	}
        
 	
 	//	if( (fPedestalMode || fMakeCommonModePlots) && !CM_ENABLED ){ 
@@ -2519,6 +2661,9 @@ Int_t   SBSGEMModule::Decode( const THaEvData& evdata ){
 	  //std::cout << "strip, axis = " << strip << ", " << axis << std::endl;
 	  
 	  fStrip[fNstrips_hit] = strip;
+	  
+	  if( fBufCurrent >= 0 ) fBufHitIndex[fBufCurrent] = fNstrips_hit;
+	  
 	  fAxis[fNstrips_hit] = axis;
 	  fStripRaw[fNstrips_hit] = rawStrip[fN_MPD_TIME_SAMP * istrip];
 	  
@@ -2817,6 +2962,9 @@ Int_t   SBSGEMModule::Decode( const THaEvData& evdata ){
 	  //std::cout << "strip, axis = " << strip << ", " << axis << std::endl;
 	  
 	  fStrip[fNstrips_hit] = strip;
+
+	  if( fBufCurrent >= 0 ) fBufHitIndex[fBufCurrent] = fNstrips_hit;
+	  
 	  fAxis[fNstrips_hit] = axis;
 	  fStripRaw[fNstrips_hit] = rawStrip[fN_MPD_TIME_SAMP * istrip];	  
 
@@ -7185,4 +7333,38 @@ int SBSGEMModule::GetNumGoodHitsAPV( UInt_t isamp, const mpdmap_t &apvinfo, UInt
   }
 
   return ngood;
+}
+
+//_________________________________________________________________________________
+// Called by the tracker after track finding: store one track's projection onto this
+// module and tag buffered strips within +/- fMLWindowStrips of it.
+void SBSGEMModule::AddMLProjection( Int_t itrack, Double_t uproj, Double_t vproj, Int_t hashit,
+                                    Int_t nhits, Double_t uhit, Double_t vhit ){
+  if( !fMLBufferOn || fNproj >= (Int_t) fProjTrack.size() ) return;
+
+  // local position -> strip number (inverse of pos = (strip + 0.5 - 0.5*N)*pitch + offset):
+  Double_t ustrip = ( uproj - fUStripOffset )/fUStripPitch + 0.5*fNstripsU - 0.5;
+  Double_t vstrip = ( vproj - fVStripOffset )/fVStripPitch + 0.5*fNstripsV - 0.5;
+
+  Int_t ip = fNproj;
+  fProjTrack[ip]  = itrack;
+  fProjHasHit[ip] = hashit;
+  fProjNhits[ip]  = nhits;
+  fProjU[ip] = uproj;
+  fProjV[ip] = vproj;
+  fProjUstrip[ip] = ustrip;
+  fProjVstrip[ip] = vstrip;
+  fProjHitU[ip] = uhit;
+  fProjHitV[ip] = vhit;
+  fNproj++;
+
+  // tag buffered strips; if windows of two tracks overlap, keep the nearer track:
+  for( Int_t ib=0; ib<fNbuf; ib++ ){
+    Double_t d = double( fBufStrip[ib] ) - ( fBufIsU[ib] ? ustrip : vstrip );
+    if( fabs(d) <= fMLWindowStrips &&
+        ( fBufTrack[ib] < 0 || fabs(d) < fabs(fBufDstrip[ib]) ) ){
+      fBufTrack[ib]  = itrack;
+      fBufDstrip[ib] = d;
+    }
+  }
 }

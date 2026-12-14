@@ -550,7 +550,52 @@ class SBSGEMModule : public THaSubDetector {
   std::vector<Double_t> fADCsamples1D; //1D array to hold ADC samples; should end up with dimension fNstrips_hit*fN_MPD_TIME_SAMP
   std::vector<Int_t> fRawADCsamples1D;
   std::vector<Double_t> fADCsamplesDeconv1D; //1D array of deconvoluted ADC samples
+
+  // ---------------- ML strip buffer (DB flag "mlbuffer", default off) ----------------
+  // Every decoded strip of every APV with data, captured BEFORE offline zero
+  // suppression and BEFORE bad-common-mode rejection. Filled in Decode().
+  enum EMLBufFlags { kMLPassZS = 1, kMLGoodCM = 2, kMLFullReadout = 4,
+                     kMLOnlineCM = 8, kMLCMOutOfRange = 16 };
+  Bool_t fMLBufferOn;
+  Int_t  fNbuf;          // buffered strips this event
+  Int_t  fNbuf_samples;  // fNbuf * fN_MPD_TIME_SAMP
+  Int_t  fBufCurrent;    // buffer index of strip being processed, -1 if none
+  std::vector<UInt_t>   fBufStrip;     // strip number
+  std::vector<UInt_t>   fBufIsU;       // 1 = U, 0 = V
+  std::vector<Int_t>    fBufAPVindex;  // index into per-APV arrays
+  std::vector<Double_t> fBufADC;       // ped+CM subtracted, before gain; isamp + Nsamp*ibuf
+  std::vector<Int_t>    fBufRawADC;    // ADC as decoded;               isamp + Nsamp*ibuf
+  std::vector<Double_t> fBufPed;       // offline pedestal
+  std::vector<Double_t> fBufRMS;       // pedestal RMS
+  std::vector<Double_t> fBufGain;      // APV gain (NOT applied to fBufADC)
+  std::vector<UInt_t>   fBufFlags;     // EMLBufFlags bit mask
+  std::vector<Int_t>    fBufHitIndex;  // index into strip.* arrays, -1 if not kept
+
+  Int_t  fNbufAPV;          // buffered APVs this event
+  Int_t  fNbufAPV_samples;  // fNbufAPV * fN_MPD_TIME_SAMP
+  std::vector<UInt_t>   fBufAPVpos;
+  std::vector<UInt_t>   fBufAPVisU;
+  std::vector<UInt_t>   fBufAPVnch;       // channels received (128 = full readout)
+  std::vector<UInt_t>   fBufAPVflags;     // EMLBufFlags bits 1-4
+  std::vector<Double_t> fBufAPVCM;        // offline CM per sample;  isamp + Nsamp*iapv
+  std::vector<Double_t> fBufAPVCMonline;  // online CM per sample
+  std::vector<Double_t> fBufAPVCMcorr;    // CM correction per sample
   
+    // ---------------- ML track projections (filled by the tracker) ----------------
+  static const Int_t kMaxMLProj = 16;     // max track projections stored per module per event
+  Int_t  fNproj;                          // number of track projections onto this module
+  std::vector<Int_t>    fProjTrack;       // track index
+  std::vector<Int_t>    fProjHasHit;      // 1 = standard hit on this track here (class A), 0 = no hit (class B)
+  std::vector<Int_t>    fProjNhits;       // number of hits on the track
+  std::vector<Double_t> fProjU, fProjV;           // projected local U,V [m] (exclusive for class A)
+  std::vector<Double_t> fProjUstrip, fProjVstrip; // projected position in strip units
+  std::vector<Double_t> fProjHitU, fProjHitV;     // standard hit U,V (class A), else -1e9
+  std::vector<Int_t>    fBufTrack;        // per buffered strip: nearest track within window, -1 if none
+  std::vector<Double_t> fBufDstrip;       // per buffered strip: istrip - projected strip of that track
+  Double_t fMLWindowStrips;               // DB "mlwindow": tagging half-width in strips (default 50)
+
+  void AddMLProjection( Int_t itrack, Double_t uproj, Double_t vproj, Int_t hashit,
+                        Int_t nhits, Double_t uhit, Double_t vhit );
   /////////////////////// End of global variables needed for ROOT Tree/Histogram output ///////////////////////
   //////////////////////////////////////////////////////////////////////////////////////////////
   //  Define some global variables for tests/cuts                                             //

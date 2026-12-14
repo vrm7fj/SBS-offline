@@ -2663,6 +2663,28 @@ void SBSGEMTrackerBase::fill_good_hit_arrays() { //this gets called at the end o
 	  
 	  fModules[module]->fTrackPassedThrough = 1;
 	  
+	  // ML buffer: store this track's projection onto the module and tag nearby buffered strips.
+	  if( fModules[module]->fMLBufferOn ){
+	    TVector2 UVproj = GetUVTrack( module, TrackOrigin, TrackDirection );
+	    Int_t hashit = 0;
+	    Double_t uhit = -1.e9, vhit = -1.e9;
+	    if( module == moduleontrack ){
+	      for( int ihit=0; ihit<fNhitsOnTrack[itrack]; ihit++ ){
+		if( fModListTrack[itrack][ihit] != module ) continue;
+		sbsgemhit_t *h = &( fModules[module]->fHits[ fHitListTrack[itrack][ihit] ] );
+		hashit = 1;
+		uhit = h->uhit;
+		vhit = h->vhit;
+		// exclusive projection (track refit without this hit); eresid = hit - track_excl:
+		UVproj.Set( uhit - feresidu_hits[itrack][ihit], vhit - feresidv_hits[itrack][ihit] );
+		break;
+	      }
+	    }
+      if( moduleontrack >= 0 && module != moduleontrack ) hashit = 2;  // layer's hit is in an overlapping module
+	    fModules[module]->AddMLProjection( itrack, UVproj.X(), UVproj.Y(), hashit,
+	                                       fNhitsOnTrack[itrack], uhit, vhit );
+	  }
+
 	  if( fMakeEfficiencyPlots && fNhitsOnTrack[itrack] >= minhits && itrack == 0 ){
 	  //if( fMakeEfficiencyPlots && itrack == 0 ){
 
